@@ -1,0 +1,115 @@
+name: MCP Build & Release
+
+on:
+  push:
+    branches:
+      - 'rpc-*'
+    tags:
+      - 'v*-mcp*'
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Platforms to build (windows, all)'
+        type: choice
+        default: windows
+        options:
+          - windows
+          - all
+      create_release:
+        description: 'Publish a GitHub Release from this run'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Custom release tag (defaults to tag name or rpc-latest)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_windows:
+    name: Build Windows (x64)
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      build-deps-only: false
+    secrets: inherit
+
+  build_macos:
+    name: Build macOS (arm64)
+    if: startsWith(github.ref, 'refs/tags/') || inputs.platforms == 'all'
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: macos-15
+      arch: arm64
+      build-deps-only: false
+    secrets: inherit
+
+  build_ubuntu:
+    name: Build Ubuntu 24.04 (AppImage)
+    if: startsWith(github.ref, 'refs/tags/') || inputs.platforms == 'all'
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+      build-deps-only: false
+    secrets: inherit
+
+  release:
+    name: Publish GitHub Release
+    needs: [build_windows, build_macos, build_ubuntu]
+    if: |
+      always() &&
+      needs.build_windows.result == 'success' &&
+      (needs.build_macos.result == 'success' || needs.build_macos.result == 'skipped') &&
+      (needs.build_ubuntu.result == 'success' || needs.build_ubuntu.result == 'skipped') &&
+      (startsWith(github.ref, 'refs/tags/') || inputs.create_release == true)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-artifacts
+
+      - name: Resolve release tag & title
+        id: meta
+        run: |
+          ver=$(grep 'set(SLIC3R_VERSION' version.inc | cut -d '"' -f2)
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            tag="${{ inputs.release_tag }}"
+          else
+            tag="v${ver}-mcp"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Bambu Studio ${{ steps.meta.outputs.version }} (Built-in MCP)
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## Bambu Studio with Built-in Native MCP Server
+
+            - **Streamable HTTP Endpoint**: `http://127.0.0.1:28765/mcp` (configure in **Preferences → MCP**)
+            - **Health Check**: `http://127.0.0.1:28765/health`
+            - **37 Native Tools**: Studio, Project, Scene & 3D Prepare toolbar, Presets/Params, Slicing/Plate Check/Print Plate Dialog, OrcaSlicer Calibration (`calib_run` + `calib_apply`), and Device Control.
+            - See [`docs/MCP.md`](docs/MCP.md) for client configuration and full tool list.
+          files: |
+            release-artifacts/*
