@@ -133,6 +133,7 @@ public:
     wxWindow* create_general_tab();
     wxWindow* create_user_tab();
     wxWindow* create_3d_tab();
+    wxWindow* create_mcp_tab();
     wxWindow* create_other_tab();
     wxWindow* create_developer_tab();
     wxBoxSizer *create_bottom_buttons();

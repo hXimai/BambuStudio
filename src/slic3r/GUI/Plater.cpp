@@ -160,6 +160,7 @@
 #include "MsgDialog.hpp"
 #include "SingleChoiceDialog.hpp"
 #include "TextureImportDialog.hpp"
+#include "McpRpcServer.hpp"
 #include "ProjectDirtyStateManager.hpp"
 #include "Gizmos/GLGizmoSimplify.hpp" // create suggestion notification
 #include "Gizmos/GLGizmoSVG.hpp" // Drop SVG file
@@ -12864,7 +12865,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                         }
 
                         auto choise = wxGetApp().app_config->get("no_warn_when_modified_gcodes");
-                        if (choise.empty() || choise != "true") {
+                        if (!McpRpcServer::is_headless_rpc_active() && (choise.empty() || choise != "true")) {
                             // BBS: first validate the printer
                             // validate the system profiles
                             std::set<std::string> modified_gcodes;
@@ -14205,6 +14206,13 @@ bool Plater::priv::run_textured_mesh_import_dialog(Slic3r::Model& loaded_model, 
             }
             filament_entries.push_back(std::move(entry));
         }
+    }
+
+    if (McpRpcServer::is_headless_rpc_active()) {
+        BOOST_LOG_TRIVIAL(info) << "handle_textured_mesh_import: headless MCP RPC active, skipping modal TextureImportDialog";
+        result.skipped = true;
+        loaded_model.texture_mesh.reset();
+        return true;
     }
 
     TextureImportDialog dlg(q, *loaded_model.texture_mesh, filament_entries,

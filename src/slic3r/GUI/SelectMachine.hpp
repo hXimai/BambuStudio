@@ -640,6 +640,37 @@ public:
     Plater* get_plater() const { return m_plater; }
     MachineObject* get_current_machine() const;
 
+    struct RpcPrintDialogOptions {
+        bool        active{false};
+        std::string bed_leveling;       // "", "on", "off", "auto"
+        std::string flow_cali;          // "", "on", "off", "auto"
+        std::string timelapse;          // "", "on", "off"
+        std::string nozzle_offset_cali; // "", "on", "off", "auto"
+        std::string project_name;
+    };
+
+    struct RpcPrintDialogState {
+        bool        shown{false};
+        bool        send_enabled{false};
+        bool        sending{false};
+        std::string printer_name;
+        std::string dev_id;
+        std::string project_name;
+        std::string bed_leveling;
+        std::string flow_cali;
+        std::string timelapse;
+        std::string nozzle_offset_cali;
+        std::string ams_mapping;
+        int         plate_index{0};
+    };
+
+    static void set_pending_rpc_options(const RpcPrintDialogOptions& opts);
+    void        apply_rpc_options(const RpcPrintDialogOptions& opts);
+    void        apply_pending_rpc_options();
+    bool        trigger_rpc_send();
+    void        trigger_rpc_cancel();
+    RpcPrintDialogState get_rpc_dialog_state() const;
+
 private:
     void EnableEditing(bool enable);
     void apply_print_type_wording();

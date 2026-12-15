@@ -30,6 +30,11 @@ public:
 
     bool is_timelapse_storage_low(const std::string& storage) const;
 
+    int get_internal_free_kb() const { return tl_internal_free_kb; }
+    int get_internal_total_kb() const { return tl_internal_total_kb; }
+    int get_external_free_kb() const { return tl_external_free_kb; }
+    int get_external_total_kb() const { return tl_external_total_kb; }
+
 private:
     MachineObject *m_owner;
     SdcardState    m_sdcard_state  { NO_SDCARD };

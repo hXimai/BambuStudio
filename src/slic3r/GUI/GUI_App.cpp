@@ -124,6 +124,7 @@
 #include "KBShortcutsDialog.hpp"
 #include "DownloadProgressDialog.hpp"
 #include "HttpServer.hpp"
+#include "McpRpcServer.hpp"
 
 #include "BitmapCache.hpp"
 #include "Notebook.hpp"
@@ -3063,6 +3064,7 @@ bool GUI_App::OnInit()
 
 int GUI_App::OnExit()
 {
+    McpRpcServer::instance().stop();
 #ifdef __APPLE__
     UnRegisterMacPowerCallBack();
 #endif
@@ -3998,6 +4000,7 @@ bool GUI_App::on_init_inner()
             this->mainframe->register_win32_callbacks();
 #endif
             this->post_init();
+            McpRpcServer::instance().start_if_enabled();
 
             if (!m_download_file_url.empty()) {
                 request_model_download(m_download_file_url);

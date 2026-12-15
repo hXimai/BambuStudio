@@ -1,4 +1,9 @@
 #include "Preferences.hpp"
+#include "McpRpcServer.hpp"
+#include <wx/clipbrd.h>
+#include <wx/checkbox.h>
+#include <wx/textctrl.h>
+#include <wx/button.h>
 #include "OptionsGroup.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
@@ -1325,6 +1330,7 @@ void PreferencesDialog::create()
     add_tab(_CTX(L_CONTEXT("User", "Preference"), "Preference"), create_user_tab());
     add_tab(_CTX(L_CONTEXT("3D", "Preference"), "Preference"), create_3d_tab());
     add_tab(_CTX(L_CONTEXT("Other", "Preference"), "Preference"), create_other_tab());
+    add_tab(wxString::FromUTF8("MCP"), create_mcp_tab());
 
 #if !BBL_RELEASE_TO_PUBLIC
     add_tab(_L("Developer Tools"), create_developer_tab());
@@ -1435,6 +1441,142 @@ void PreferencesDialog::Split(const std::string &src, const std::string &separat
 
     substring = str.substr(start);
     dest.push_back(substring);
+}
+
+wxWindow *PreferencesDialog::create_mcp_tab()
+{
+    auto *panel = new wxScrolledWindow(m_book, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
+    panel->SetScrollRate(0, FromDIP(16));
+    auto *root = new wxBoxSizer(wxVERTICAL);
+    auto *pad  = new wxBoxSizer(wxVERTICAL);
+
+    auto &mcp = McpRpcServer::instance();
+
+    // --- Status & Endpoint ---
+    auto *title_srv = new wxStaticText(panel, wxID_ANY, wxString::FromUTF8("Built-in MCP Server (Streamable HTTP + Named Pipe)"));
+    title_srv->SetFont(title_srv->GetFont().Bold());
+    pad->Add(title_srv, 0, wxBOTTOM, FromDIP(8));
+
+    auto *status_lbl = new wxStaticText(panel, wxID_ANY, wxEmptyString);
+    pad->Add(status_lbl, 0, wxEXPAND | wxBOTTOM, FromDIP(10));
+
+    auto update_status_ui = [status_lbl, &mcp]() {
+        bool running = mcp.is_running();
+        wxString txt = running
+            ? wxString::FromUTF8("Status: RUNNING  |  Endpoint: " + mcp.endpoint_url() +
+                                 "  |  Tools: " + std::to_string(mcp.enabled_tool_count()) +
+                                 " (rev " + std::to_string(mcp.tools_revision()) + ")")
+            : wxString::FromUTF8("Status: STOPPED  |  Endpoint: " + mcp.endpoint_url());
+        status_lbl->SetLabel(txt);
+    };
+
+    // --- Port & Auto-start ---
+    auto *port_row = new wxBoxSizer(wxHORIZONTAL);
+    port_row->Add(new wxStaticText(panel, wxID_ANY, wxString::FromUTF8("HTTP Port:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+    auto *port_input = new wxTextCtrl(panel, wxID_ANY, std::to_string(mcp.get_config().http_port), wxDefaultPosition, wxSize(FromDIP(90), -1));
+    port_row->Add(port_input, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+    auto *apply_port_btn = new wxButton(panel, wxID_ANY, wxString::FromUTF8("Apply Port"));
+    port_row->Add(apply_port_btn, 0, wxALIGN_CENTER_VERTICAL);
+    pad->Add(port_row, 0, wxBOTTOM, FromDIP(8));
+
+    auto *auto_cb = new wxCheckBox(panel, wxID_ANY, wxString::FromUTF8("Auto-start MCP Server when Bambu Studio launches"));
+    auto_cb->SetValue(mcp.get_config().auto_start);
+    pad->Add(auto_cb, 0, wxBOTTOM, FromDIP(10));
+
+    // --- Control buttons ---
+    auto *btn_row      = new wxBoxSizer(wxHORIZONTAL);
+    auto *toggle_btn   = new wxButton(panel, wxID_ANY, mcp.is_running() ? wxString::FromUTF8("Stop Server") : wxString::FromUTF8("Start Server"));
+    auto *restart_btn  = new wxButton(panel, wxID_ANY, wxString::FromUTF8("Restart"));
+    auto *refresh_btn  = new wxButton(panel, wxID_ANY, wxString::FromUTF8("Refresh Tools"));
+    auto *copy_cfg_btn = new wxButton(panel, wxID_ANY, wxString::FromUTF8("Copy MCP Config"));
+    btn_row->Add(toggle_btn, 0, wxRIGHT, FromDIP(6));
+    btn_row->Add(restart_btn, 0, wxRIGHT, FromDIP(6));
+    btn_row->Add(refresh_btn, 0, wxRIGHT, FromDIP(6));
+    btn_row->Add(copy_cfg_btn, 0);
+    pad->Add(btn_row, 0, wxBOTTOM, FromDIP(14));
+
+    // --- Tool Group Toggles ---
+    auto *title_tools = new wxStaticText(panel, wxID_ANY, wxString::FromUTF8("Enabled Tool Groups (changes take effect immediately)"));
+    title_tools->SetFont(title_tools->GetFont().Bold());
+    pad->Add(title_tools, 0, wxBOTTOM, FromDIP(6));
+
+    const std::vector<std::pair<std::string, std::string>> group_defs = {
+        {"studio",  "Studio Control (studio_status, studio_tab, studio_undo, studio_redo, studio_assembly_view)"},
+        {"project", "Project Management (project_new, project_open, project_save, project_export)"},
+        {"scene",   "Scene & Models (scene_list, plate_*, model_import/transform/action/boolean/assemble/text/paint/brim_ears/measure)"},
+        {"preset",  "Presets & Params (preset_list/select/save, param_get/set, filament_manage)"},
+        {"slice",   "Slicing & Printing (plate_slice, plate_check, plate_print dialog/headless)"},
+        {"calib",   "OrcaSlicer Calibration (calib_run, calib_apply: flowrate, PA, temp, max_vol_speed, retraction, VFA)"},
+        {"device",  "Device & Hardware (device_list, device_select, device_control: progress/nozzle/temps/sdcard)"},
+    };
+
+    McpConfig cur_cfg = mcp.get_config();
+    for (const auto &g : group_defs) {
+        auto *cb = new wxCheckBox(panel, wxID_ANY, wxString::FromUTF8(g.second));
+        auto it  = cur_cfg.groups.find(g.first);
+        cb->SetValue(it == cur_cfg.groups.end() ? true : it->second);
+        std::string gkey = g.first;
+        cb->Bind(wxEVT_CHECKBOX, [cb, gkey, update_status_ui, &mcp](wxCommandEvent &) {
+            McpConfig c = mcp.get_config();
+            c.groups[gkey] = cb->GetValue();
+            mcp.set_config(c);
+            update_status_ui();
+        });
+        pad->Add(cb, 0, wxBOTTOM, FromDIP(4));
+    }
+
+    // --- Bind control actions ---
+    auto_cb->Bind(wxEVT_CHECKBOX, [auto_cb, &mcp](wxCommandEvent &) {
+        McpConfig c = mcp.get_config();
+        c.auto_start = auto_cb->GetValue();
+        mcp.set_config(c);
+    });
+
+    apply_port_btn->Bind(wxEVT_BUTTON, [port_input, update_status_ui, &mcp](wxCommandEvent &) {
+        long p = 28765;
+        if (port_input->GetValue().ToLong(&p) && p >= 1024 && p <= 65535) {
+            McpConfig c = mcp.get_config();
+            c.http_port = static_cast<int>(p);
+            mcp.set_config(c);
+            update_status_ui();
+        }
+    });
+
+    toggle_btn->Bind(wxEVT_BUTTON, [toggle_btn, update_status_ui, &mcp](wxCommandEvent &) {
+        if (mcp.is_running()) {
+            mcp.stop();
+            toggle_btn->SetLabel(wxString::FromUTF8("Start Server"));
+        } else {
+            mcp.start();
+            toggle_btn->SetLabel(wxString::FromUTF8("Stop Server"));
+        }
+        update_status_ui();
+    });
+
+    restart_btn->Bind(wxEVT_BUTTON, [toggle_btn, update_status_ui, &mcp](wxCommandEvent &) {
+        mcp.restart();
+        toggle_btn->SetLabel(wxString::FromUTF8("Stop Server"));
+        update_status_ui();
+    });
+
+    refresh_btn->Bind(wxEVT_BUTTON, [update_status_ui, &mcp](wxCommandEvent &) {
+        mcp.refresh_tools();
+        update_status_ui();
+    });
+
+    copy_cfg_btn->Bind(wxEVT_BUTTON, [copy_cfg_btn, &mcp](wxCommandEvent &) {
+        std::string snippet = "{\n  \"bambu-studio\": {\n    \"url\": \"" + mcp.endpoint_url() + "\"\n  }\n}";
+        if (wxTheClipboard->Open()) {
+            wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(snippet)));
+            wxTheClipboard->Close();
+            copy_cfg_btn->SetLabel(wxString::FromUTF8("Copied!"));
+        }
+    });
+
+    update_status_ui();
+    root->Add(pad, 1, wxEXPAND | wxALL, FromDIP(16));
+    panel->SetSizer(root);
+    return panel;
 }
 
 wxWindow *PreferencesDialog::create_general_tab()

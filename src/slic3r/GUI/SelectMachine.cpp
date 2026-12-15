@@ -6417,11 +6417,106 @@ bool SelectMachineDialog::Show(bool show)
     update_user_machine_list();
     update_by_obj(get_current_machine());
 
+    apply_pending_rpc_options();
+
     Layout();
     Fit();
     fit_scroll_area_to_screen();
     CenterOnParent();
     return DPIDialog::Show(show);
+}
+
+namespace {
+SelectMachineDialog::RpcPrintDialogOptions g_pending_rpc_print_options;
+}
+
+void SelectMachineDialog::set_pending_rpc_options(const RpcPrintDialogOptions& opts)
+{
+    g_pending_rpc_print_options = opts;
+    g_pending_rpc_print_options.active = true;
+}
+
+void SelectMachineDialog::apply_pending_rpc_options()
+{
+    if (!g_pending_rpc_print_options.active) return;
+    RpcPrintDialogOptions opts = g_pending_rpc_print_options;
+    g_pending_rpc_print_options = RpcPrintDialogOptions{};
+    apply_rpc_options(opts);
+}
+
+void SelectMachineDialog::apply_rpc_options(const RpcPrintDialogOptions& opts)
+{
+    auto set_opt = [this](const std::string& key, const std::string& val) {
+        if (val.empty()) return;
+        auto it = m_checkbox_list.find(key);
+        if (it == m_checkbox_list.end() || !it->second) return;
+        if (it->second->contain_opt(val)) {
+            it->second->setValue(val);
+        } else if (val == "on" && it->second->contain_opt("auto")) {
+            it->second->setValue("auto");
+        }
+    };
+
+    set_opt("bed_leveling", opts.bed_leveling);
+    set_opt("flow_cali", opts.flow_cali);
+    set_opt("timelapse", opts.timelapse);
+    set_opt("nozzle_offset_cali", opts.nozzle_offset_cali);
+
+    if (!opts.project_name.empty()) {
+        m_current_project_name = wxString::FromUTF8(opts.project_name);
+        if (m_rename_text) m_rename_text->SetLabel(m_current_project_name);
+        if (m_rename_input) m_rename_input->GetTextCtrl()->SetValue(m_current_project_name);
+    }
+
+    save_option_vals();
+    Layout();
+    Refresh();
+}
+
+bool SelectMachineDialog::trigger_rpc_send()
+{
+    if (!IsShown() || !m_button_ensure || !m_button_ensure->IsEnabled() || m_is_in_sending_mode) {
+        return false;
+    }
+    wxCommandEvent evt(wxEVT_BUTTON, m_button_ensure->GetId());
+    evt.SetEventObject(m_button_ensure);
+    on_ok_btn(evt);
+    return true;
+}
+
+void SelectMachineDialog::trigger_rpc_cancel()
+{
+    if (IsShown()) {
+        EndModal(wxID_CANCEL);
+    }
+}
+
+SelectMachineDialog::RpcPrintDialogState SelectMachineDialog::get_rpc_dialog_state() const
+{
+    RpcPrintDialogState st;
+    st.shown        = IsShown();
+    st.send_enabled = m_button_ensure && m_button_ensure->IsEnabled();
+    st.sending      = m_is_in_sending_mode;
+    st.project_name = m_current_project_name.utf8_string();
+    st.plate_index  = m_print_plate_idx + 1;
+    if (MachineObject* obj = get_current_machine()) {
+        st.printer_name = obj->get_dev_name();
+        st.dev_id       = obj->get_dev_id();
+    }
+    auto get_opt = [this](const std::string& key) -> std::string {
+        auto it = m_checkbox_list.find(key);
+        if (it == m_checkbox_list.end() || !it->second || !it->second->IsShown()) return "";
+        return it->second->getValue();
+    };
+    st.bed_leveling       = get_opt("bed_leveling");
+    st.flow_cali          = get_opt("flow_cali");
+    st.timelapse          = get_opt("timelapse");
+    st.nozzle_offset_cali = get_opt("nozzle_offset_cali");
+    std::string m1, m2, minfo;
+    if (get_ams_mapping_result(m1, m2, minfo)) {
+        st.ams_mapping = m1;
+    }
+    return st;
 }
 
 SelectMachineDialog::~SelectMachineDialog()
