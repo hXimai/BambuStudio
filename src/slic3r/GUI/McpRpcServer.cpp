@@ -2,6 +2,7 @@
 
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
+#include "Monitor.hpp"
 #include "Plater.hpp"
 #include "PartPlate.hpp"
 #include "SelectMachine.hpp"
@@ -58,6 +59,7 @@
 #include <future>
 #include <memory>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -65,6 +67,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 
 namespace Slic3r {
@@ -241,6 +247,63 @@ std::string job_state_name(std::optional<DevJobState> st)
     }
 }
 
+bool is_studio_liveview_active()
+{
+    MainFrame *mf = wxGetApp().mainframe;
+    if (!mf || !mf->m_monitor) return false;
+    StatusPanel *sp = mf->m_monitor->get_status_panel();
+    if (!sp) return false;
+    MediaPlayCtrl *mpc = sp->get_media_play_ctrl();
+    return mpc && mpc->IsLiveviewActive();
+}
+
+json enforce_camera_close(MachineObject *dev, bool disable_recording = true, bool disable_timelapse = false, bool turn_off_light = false)
+{
+    bool liveview_stopped = false;
+    if (MainFrame *mf = wxGetApp().mainframe; mf && mf->m_monitor) {
+        if (StatusPanel *sp = mf->m_monitor->get_status_panel()) {
+            sp->close_camera_fullscreen();
+            if (MediaPlayCtrl *mpc = sp->get_media_play_ctrl()) {
+                liveview_stopped = mpc->IsLiveviewActive();
+                mpc->StopLiveview();
+            }
+        }
+    }
+
+    bool recording_disabled = false;
+    bool timelapse_disabled = false;
+    bool light_turned_off   = false;
+    if (dev) {
+        if (disable_recording) {
+            dev->command_ipcam_record(false);
+            std::vector<int> cams = dev->enable_record_cams;
+            for (int cam_id : dev->support_record_cams) {
+                if (std::find(cams.begin(), cams.end(), cam_id) == cams.end()) cams.push_back(cam_id);
+            }
+            for (int cam_id : cams) {
+                dev->command_ipcam_record_cam(cam_id, false);
+            }
+            recording_disabled = true;
+        }
+        if (disable_timelapse) {
+            dev->command_ipcam_timelapse(false);
+            timelapse_disabled = true;
+        }
+        if (turn_off_light && dev->GetLamp()) {
+            dev->GetLamp()->CtrlSetChamberLight(DevLamp::LIGHT_EFFECT_OFF);
+            light_turned_off = true;
+        }
+    }
+
+    return json{
+        {"cameraClosed", true},
+        {"liveviewStopped", liveview_stopped},
+        {"recordingDisabled", recording_disabled},
+        {"timelapseDisabled", timelapse_disabled},
+        {"lightTurnedOff", light_turned_off}
+    };
+}
+
 json summarize_machine(MachineObject *obj, bool is_selected, bool include_secrets = false)
 {
     if (!obj) return json(nullptr);
@@ -263,6 +326,9 @@ json summarize_machine(MachineObject *obj, bool is_selected, bool include_secret
         {"cloudMode", obj->is_cloud_mode_printer()},
         {"hasAms", obj->HasAms()},
         {"cameraReady", obj->GetCamera() ? obj->GetCamera()->IsIpcamReady() : false},
+        {"cameraRecording", obj->camera_recording_when_printing || !obj->enable_record_cams.empty()},
+        {"timelapseEnabled", obj->camera_timelapse},
+        {"liveviewActive", is_selected ? is_studio_liveview_active() : false},
         {"lightOn", obj->GetLamp() ? obj->GetLamp()->IsChamberLightOn() : false},
         {"state", state_str},
         {"progress", obj->mc_print_percent},
@@ -371,9 +437,11 @@ json read_slice_summary(Plater *plater, int plate_idx_zero_based)
     const auto &mode = res->print_statistics.modes[0];
     double total_vol_mm3 = 0.0;
     double grams = 0.0;
+    std::optional<DynamicPrintConfig> full_cfg_opt;
     const ConfigOptionFloats *densities = nullptr;
     if (PresetBundle *pb = wxGetApp().preset_bundle) {
-        densities = pb->full_config().option<ConfigOptionFloats>("filament_density");
+        full_cfg_opt = pb->full_config();
+        densities = full_cfg_opt->option<ConfigOptionFloats>("filament_density");
     }
     for (const auto &kv : res->print_statistics.total_volumes_per_extruder) {
         total_vol_mm3 += kv.second;
@@ -402,11 +470,12 @@ void refresh_ui_after_config_change(Plater *plater)
 {
     PresetBundle *pb = wxGetApp().preset_bundle;
     if (!pb) return;
+    DynamicPrintConfig cfg = pb->full_config();
     if (wxGetApp().mainframe) {
-        wxGetApp().mainframe->on_config_changed(&pb->full_config());
+        wxGetApp().mainframe->on_config_changed(&cfg);
     }
     if (plater) {
-        plater->on_config_change(pb->full_config());
+        plater->on_config_change(cfg);
         plater->update();
     }
 }
@@ -418,6 +487,8 @@ json dispatch_method(const std::string &method, const json &params, const std::s
         unsigned long pid = 0;
 #ifdef _WIN32
         pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+        pid = static_cast<unsigned long>(getpid());
 #endif
         return json{{"ok", true}, {"version", SLIC3R_VERSION}, {"pid", pid}, {"pipe", pipe_name}};
     }
@@ -430,6 +501,8 @@ json dispatch_method(const std::string &method, const json &params, const std::s
             unsigned long  pid    = 0;
 #ifdef _WIN32
             pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+            pid = static_cast<unsigned long>(getpid());
 #endif
             json presets = json::object();
             double preset_nozzle = 0.0;
@@ -770,10 +843,10 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                 for (ModelInstance *inst : obj->instances) {
                     if (!inst) continue;
                     if (params.contains("position") && params["position"].is_array() && params["position"].size() == 3) {
-                        inst->set_offset(Vec3d(params["position"][0], params["position"][1], params["position"][2]));
+                        inst->set_offset(Vec3d(params["position"][0].get<double>(), params["position"][1].get<double>(), params["position"][2].get<double>()));
                     }
                     if (params.contains("translate") && params["translate"].is_array() && params["translate"].size() == 3) {
-                        inst->set_offset(inst->get_offset() + Vec3d(params["translate"][0], params["translate"][1], params["translate"][2]));
+                        inst->set_offset(inst->get_offset() + Vec3d(params["translate"][0].get<double>(), params["translate"][1].get<double>(), params["translate"][2].get<double>()));
                     }
                     if (params.contains("rotate") && params["rotate"].is_array() && params["rotate"].size() == 3) {
                         inst->set_rotation(Vec3d(
@@ -786,7 +859,7 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                             double s = params["scale"].get<double>();
                             inst->set_scaling_factor(Vec3d(s, s, s));
                         } else if (params["scale"].is_array() && params["scale"].size() == 3) {
-                            inst->set_scaling_factor(Vec3d(params["scale"][0], params["scale"][1], params["scale"][2]));
+                            inst->set_scaling_factor(Vec3d(params["scale"][0].get<double>(), params["scale"][1].get<double>(), params["scale"][2].get<double>()));
                         }
                     }
                 }
@@ -1148,8 +1221,8 @@ json dispatch_method(const std::string &method, const json &params, const std::s
             if (mode == "point_to_point") {
                 if (!params.contains("sourcePoint") || !params.contains("targetPoint"))
                     throw std::runtime_error("point_to_point requires sourcePoint and targetPoint [x,y,z]");
-                Vec3d sp(params["sourcePoint"][0], params["sourcePoint"][1], params["sourcePoint"][2]);
-                Vec3d tp(params["targetPoint"][0], params["targetPoint"][1], params["targetPoint"][2]);
+                Vec3d sp(params["sourcePoint"][0].get<double>(), params["sourcePoint"][1].get<double>(), params["sourcePoint"][2].get<double>());
+                Vec3d tp(params["targetPoint"][0].get<double>(), params["targetPoint"][1].get<double>(), params["targetPoint"][2].get<double>());
                 Vec3d delta = tp - sp;
                 src->instances[0]->set_offset(src->instances[0]->get_offset() + delta);
                 plater->changed_object(src_idx);
@@ -1287,7 +1360,7 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                 else if (face == "right")  { surf_pos.x() = obb.max.x(); surf_n = Vec3d( 1, 0, 0); }
 
                 if (params.contains("position") && params["position"].is_array() && params["position"].size() == 3) {
-                    surf_pos = Vec3d(params["position"][0], params["position"][1], params["position"][2]);
+                    surf_pos = Vec3d(params["position"][0].get<double>(), params["position"][1].get<double>(), params["position"][2].get<double>());
                 }
                 double offset_along_n = engrave ? (-thickness + 0.05) : (-embed);
                 surf_pos += surf_n * offset_along_n;
@@ -1308,7 +1381,7 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                 ModelObject *new_obj = model.add_object(("Text_" + text).c_str(), "", std::move(mesh));
                 ModelInstance *inst = new_obj->add_instance();
                 if (params.contains("position") && params["position"].is_array() && params["position"].size() == 3) {
-                    inst->set_offset(Vec3d(params["position"][0], params["position"][1], params["position"][2]));
+                    inst->set_offset(Vec3d(params["position"][0].get<double>(), params["position"][1].get<double>(), params["position"][2].get<double>()));
                 } else {
                     Vec3d center = plater->build_volume().bounding_volume().center();
                     inst->set_offset(Vec3d(center.x(), center.y(), thickness * 0.5));
@@ -1387,25 +1460,25 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                 double cos_tol = std::cos(angle_tol * 3.14159265358979 / 180.0);
                 Vec3d dir_n(0, 0, 1);
                 if (params.contains("normal") && params["normal"].is_array() && params["normal"].size() == 3) {
-                    Vec3d n(params["normal"][0], params["normal"][1], params["normal"][2]);
+                    Vec3d n(params["normal"][0].get<double>(), params["normal"][1].get<double>(), params["normal"][2].get<double>());
                     if (n.norm() > 1e-6) dir_n = n.normalized();
                 }
 
                 std::vector<Vec3d> centers;
                 double radius = params.value("radius", 5.0);
                 if (params.contains("center") && params["center"].is_array() && params["center"].size() == 3) {
-                    centers.emplace_back(params["center"][0], params["center"][1], params["center"][2]);
+                    centers.emplace_back(params["center"][0].get<double>(), params["center"][1].get<double>(), params["center"][2].get<double>());
                 }
                 if (params.contains("points") && params["points"].is_array()) {
                     for (const auto &pt : params["points"]) {
-                        if (pt.is_array() && pt.size() >= 3) centers.emplace_back(pt[0], pt[1], pt[2]);
+                        if (pt.is_array() && pt.size() >= 3) centers.emplace_back(pt[0].get<double>(), pt[1].get<double>(), pt[2].get<double>());
                     }
                 }
                 Vec3d bmin(-1e9, -1e9, -1e9), bmax(1e9, 1e9, 1e9);
                 if (params.contains("min") && params["min"].is_array() && params["min"].size() == 3)
-                    bmin = Vec3d(params["min"][0], params["min"][1], params["min"][2]);
+                    bmin = Vec3d(params["min"][0].get<double>(), params["min"][1].get<double>(), params["min"][2].get<double>());
                 if (params.contains("max") && params["max"].is_array() && params["max"].size() == 3)
-                    bmax = Vec3d(params["max"][0], params["max"][1], params["max"][2]);
+                    bmax = Vec3d(params["max"][0].get<double>(), params["max"][1].get<double>(), params["max"][2].get<double>());
 
                 for (size_t fi = 0; fi < its.indices.size(); ++fi) {
                     const auto &tri = its.indices[fi];
@@ -1547,16 +1620,16 @@ json dispatch_method(const std::string &method, const json &params, const std::s
             if (mode == "angle") {
                 if (!params.contains("vectorA") || !params.contains("vectorB"))
                     throw std::runtime_error("measure angle requires vectorA and vectorB [x,y,z]");
-                Vec3d a(params["vectorA"][0], params["vectorA"][1], params["vectorA"][2]);
-                Vec3d b(params["vectorB"][0], params["vectorB"][1], params["vectorB"][2]);
+                Vec3d a(params["vectorA"][0].get<double>(), params["vectorA"][1].get<double>(), params["vectorA"][2].get<double>());
+                Vec3d b(params["vectorB"][0].get<double>(), params["vectorB"][1].get<double>(), params["vectorB"][2].get<double>());
                 double cos_a = std::clamp(a.normalized().dot(b.normalized()), -1.0, 1.0);
                 double deg = std::acos(cos_a) * 180.0 / 3.14159265358979;
                 return json{{"mode", "angle"}, {"degrees", deg}};
             }
             if (mode == "distance") {
                 if (params.contains("pointA") && params.contains("pointB")) {
-                    Vec3d a(params["pointA"][0], params["pointA"][1], params["pointA"][2]);
-                    Vec3d b(params["pointB"][0], params["pointB"][1], params["pointB"][2]);
+                    Vec3d a(params["pointA"][0].get<double>(), params["pointA"][1].get<double>(), params["pointA"][2].get<double>());
+                    Vec3d b(params["pointB"][0].get<double>(), params["pointB"][1].get<double>(), params["pointB"][2].get<double>());
                     Vec3d d = b - a;
                     return json{{"mode", "distance"}, {"distance", d.norm()}, {"delta", {d.x(), d.y(), d.z()}}};
                 }
@@ -2114,6 +2187,14 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                 }
             }
 
+            bool camera_recording_was_on = info.value("cameraRecording", false);
+            if (camera_recording_was_on || info.value("liveviewActive", false)) {
+                enforce_camera_close(dev, true, false, false);
+                if (camera_recording_was_on) {
+                    warnings.push_back("Printer continuous SD-card camera recording was enabled and has been automatically disabled to protect the SD card.");
+                }
+            }
+
             int active_plate = plater->get_partplate_list().get_curr_plate_index();
             PartPlate *plate = plater->get_partplate_list().get_plate(active_plate);
             bool plate_sliced = plate && plate->is_slice_result_valid();
@@ -2132,6 +2213,8 @@ json dispatch_method(const std::string &method, const json &params, const std::s
                 {"nozzleMismatch", nozzle_mismatch},
                 {"bedTemp", info.value("bedTemp", 0.0)},
                 {"nozzleTemp", info.value("nozzleTemp", 0.0)},
+                {"cameraRecording", false},
+                {"cameraClosed", true},
                 {"sdcard", info.contains("sdcard") ? info["sdcard"] : json(nullptr)},
                 {"sdCleanupRecommended", sd_cleanup_recommended},
                 {"warnings", warnings}
@@ -2168,7 +2251,9 @@ json dispatch_method(const std::string &method, const json &params, const std::s
         SelectMachineDialog::RpcPrintDialogOptions dialog_opts;
         dialog_opts.bed_leveling       = parse_opt_str("bedLeveling");
         dialog_opts.flow_cali          = parse_opt_str("flowCali");
-        dialog_opts.timelapse          = parse_opt_str("timelapse");
+        // Strictly default timelapse to "off" to protect printer SD card unless explicitly enabled.
+        std::string req_timelapse      = parse_opt_str("timelapse");
+        dialog_opts.timelapse          = req_timelapse.empty() ? "off" : req_timelapse;
         dialog_opts.nozzle_offset_cali = parse_opt_str("nozzleOffsetCali");
         dialog_opts.project_name       = proj_name_override;
         dialog_opts.active = !dialog_opts.bed_leveling.empty() || !dialog_opts.flow_cali.empty() ||
@@ -2459,6 +2544,14 @@ json dispatch_method(const std::string &method, const json &params, const std::s
             }
             if (action == "camera_info") {
                 return summarize_machine(dev, true, true);
+            }
+            if (action == "camera_close" || action == "stop_camera" || action == "disable_recording") {
+                bool disable_rec  = params.value("disableRecording", true);
+                bool disable_tl   = params.value("disableTimelapse", false);
+                bool turn_off_lgt = params.value("turnOffLight", false);
+                json res = enforce_camera_close(dev, disable_rec, disable_tl, turn_off_lgt);
+                res["action"] = "camera_close";
+                return res;
             }
             if (action == "pause") {
                 int rc = dev->command_task_pause();
@@ -2756,9 +2849,10 @@ const std::vector<NativeToolSpec> &native_tool_catalog()
          json{{"type", "object"}, {"properties", json::object()}}, true, false, true},
         {"device_select", "device", "device.select", "Select active printer by devId.",
          json{{"type", "object"}, {"properties", {{"devId", {{"type", "string"}}}}}, {"required", {"devId"}}}, false, false, true},
-        {"device_control", "device", "device.control", "Inspect status (progress/layers/nozzle/temps/fans/chamber/axis/lightOn/sdcard) or control printer: status, pause, resume, stop, set_bed_temp, set_nozzle_temp, set_chamber_temp, light_on, light_off, load_filament, unload_filament, extrude, retract, purge, home, move_axis, set_fan, set_speed, skip_objects, ams_refresh_rfid, ams_stop_drying, calibrate, set_nozzle, stop_buzzer, send_gcode.",
+        {"device_control", "device", "device.control", "Inspect status (progress/layers/nozzle/temps/fans/chamber/axis/lightOn/cameraRecording/sdcard) or control printer: status, camera_close (immediately stop liveview & disable SD-card recording), pause, resume, stop, set_bed_temp, set_nozzle_temp, set_chamber_temp, light_on, light_off, load_filament, unload_filament, extrude, retract, purge, home, move_axis, set_fan, set_speed, skip_objects, ams_refresh_rfid, ams_stop_drying, calibrate, set_nozzle, stop_buzzer, send_gcode.",
          json{{"type", "object"}, {"properties", {
-             {"action", {{"type", "string"}, {"enum", {"status", "pause", "resume", "stop", "set_bed_temp", "set_nozzle_temp", "set_chamber_temp", "light_on", "light_off", "load_filament", "unload_filament", "extrude", "retract", "purge", "home", "move_axis", "set_fan", "set_speed", "skip_objects", "ams_refresh_rfid", "ams_stop_drying", "calibrate", "set_nozzle", "stop_buzzer", "send_gcode"}}}},
+             {"action", {{"type", "string"}, {"enum", {"status", "camera_close", "pause", "resume", "stop", "set_bed_temp", "set_nozzle_temp", "set_chamber_temp", "light_on", "light_off", "load_filament", "unload_filament", "extrude", "retract", "purge", "home", "move_axis", "set_fan", "set_speed", "skip_objects", "ams_refresh_rfid", "ams_stop_drying", "calibrate", "set_nozzle", "stop_buzzer", "send_gcode"}}}},
+             {"disableRecording", {{"type", "boolean"}}}, {"disableTimelapse", {{"type", "boolean"}}}, {"turnOffLight", {{"type", "boolean"}}},
              {"temp", {{"type", "number"}}}, {"oldTemp", {{"type", "number"}}}, {"newTemp", {{"type", "number"}}},
              {"amsId", {{"oneOf", json::array({{{"type", "integer"}}, {{"type", "string"}}})}}},
              {"slotId", {{"oneOf", json::array({{{"type", "integer"}}, {{"type", "string"}}})}}},
@@ -2984,7 +3078,7 @@ std::string McpRpcServer::handle_mcp_request(const std::string &body)
                 {"protocolVersion", proto},
                 {"capabilities", {{"tools", {{"listChanged", true}}}}},
                 {"serverInfo", {{"name", "bambu-studio-native-mcp"}, {"version", SLIC3R_VERSION}}},
-                {"instructions", "Native embedded Bambu Studio MCP server. PRINT WORKFLOW RULES: (1) Before printing, call plate_check to inspect hardware state, nozzle mismatch, and SD card usage; if SD card >=70%, warn the user and ask whether to clean historical SD card files first. (2) Pre-configure any requested print options and open the native Print Plate dialog via plate_print(action='dialog'). (3) Always ask the user in session to confirm printing (listing key parameters). (4) Only after user confirms, call plate_print(action='confirm') to click Send in the native Print Plate dialog (or action='cancel' if declined)."}
+                {"instructions", "Native embedded Bambu Studio MCP server. CAMERA & SD CARD DISCIPLINE: Never enable long-running camera recording or leave liveview open (which can fill/corrupt the printer SD card). After any camera use, immediately call device_control(action='camera_close') to close liveview and disable continuous SD-card recording, and keep timelapse off unless explicitly requested. PRINT WORKFLOW RULES: (1) Before printing, call plate_check to inspect hardware state, nozzle mismatch, camera recording state, and SD card usage; if SD card >=70%, warn the user and ask whether to clean historical SD card files first. (2) Pre-configure any requested print options and open the native Print Plate dialog via plate_print(action='dialog'). (3) Always ask the user in session to confirm printing (listing key parameters). (4) Only after user confirms, call plate_print(action='confirm') to click Send in the native Print Plate dialog (or action='cancel' if declined)."}
             }}
         }.dump();
     }

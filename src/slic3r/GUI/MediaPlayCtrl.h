@@ -64,6 +64,13 @@ public:
 
     bool IsStreaming() const;
 
+    bool IsLiveviewActive() const { return m_last_state != MEDIASTATE_IDLE || m_streaming; }
+
+    void StopLiveview() {
+        if (IsStreaming()) ToggleStream();
+        Stop();
+    }
+
     void ToggleStream();
 
     void msw_rescale();
